@@ -16,3 +16,8 @@ Firmware/_testing/__pycache__/*
 Firmware/_testing/test_logs/*.log
 Firmware/_testing/test_logs/*.html
 Firmware/__pycache__/*
+.venv/
+_vendor/
+Firmware/_daq_core/rtl-sdr.h
+Firmware/_daq_core/rtl-sdr_export.h
+.DS_Store

@@ -35,7 +35,11 @@
 #include <errno.h>
 #include "log.h"
 
+#ifdef __APPLE__
+#define IQ_SERVER_PORT  	    5500
+#else
 #define IQ_SERVER_PORT  	    5000
+#endif
 
 int iq_stream_con(int * sockets)
 {
@@ -50,6 +54,8 @@ int iq_stream_con(int * sockets)
 	int sock, connected, bytes_recieved, true_value = 1;
 	socklen_t sin_size;
 	char recv_data[1024];
+	const char *env_port = getenv("HEIMDALL_IQ_PORT");
+	int port = (env_port && atoi(env_port) > 0) ? atoi(env_port) : IQ_SERVER_PORT;
 
 	struct sockaddr_in server_addr,client_addr; // This structure stores the addresses
 	
@@ -60,43 +66,55 @@ int iq_stream_con(int * sockets)
 	 /* Applying socket options*/
 	if (setsockopt(sock,SOL_SOCKET,SO_REUSEADDR,&true_value,sizeof(int)) == -1) {
 	    log_fatal("Setting socket options failed");
+		close(sock);
 		return(-1);
 	}
 	// Set server address parameters
 	server_addr.sin_family = AF_INET; // Address family
-	server_addr.sin_port = htons(IQ_SERVER_PORT);
+	server_addr.sin_port = htons(port);
 	server_addr.sin_addr.s_addr = INADDR_ANY; // Set the server IP address to own
 	bzero(&(server_addr.sin_zero),8);
 
 	if (bind(sock, (struct sockaddr *)&server_addr, sizeof(struct sockaddr)) == -1)
 	{
-		log_fatal("Unable to bind the server socket");
+		log_fatal("Unable to bind the server socket on port %d: %s", port, strerror(errno));
+		close(sock);
 		return(-1);
 	}
 	if (listen(sock, 5) == -1)
 	{
 		log_fatal("Unable to start listenning");
+		close(sock);
 		return(-1);
 	}
 
-	log_info("IQ Data TCP Server waiting for client on port %d",IQ_SERVER_PORT);	
+	log_info("IQ Data TCP Server waiting for client on port %d", port);	
 
     sin_size = sizeof(struct sockaddr_in);
     connected = accept(sock, (struct sockaddr *)&client_addr,&sin_size);
+    if (connected < 0)
+    {
+        log_error("Accept failed: %s", strerror(errno));
+        close(sock);
+        return -1;
+    }
+#ifdef SO_NOSIGPIPE
+    setsockopt(connected, SOL_SOCKET, SO_NOSIGPIPE, &true_value, sizeof(int));
+#endif
 	log_info("New connection from (%s , %d)",  inet_ntoa(client_addr.sin_addr), ntohs(client_addr.sin_port));
 	
 	log_info("Waiting for client streaming request");
-    bytes_recieved = recv(connected,recv_data,1024,0);
-    recv_data[bytes_recieved] = '\0';
+    bytes_recieved = recv(connected, recv_data, sizeof(recv_data) - 1, 0);
 
     /* User may close the socket unexpectedly */
-    if(bytes_recieved == -1)
+    if(bytes_recieved <= 0)
     {
-    	log_error("Unexpected connection close - exiting..");
+    	log_error("Unexpected connection close - waiting for next client..");
         close(connected);
         close(sock);
         return -1;
-      }
+    }
+    recv_data[bytes_recieved] = '\0';
 	  /* Streaming start command */
       if (strcmp(recv_data , "streaming") == 0)
       {

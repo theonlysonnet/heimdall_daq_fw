@@ -28,7 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h> 
 #include <unistd.h>
-#include <stdio.h>
+#include <signal.h>
 #include <string.h>
 
 #include "eth_server.h"
@@ -97,6 +97,7 @@ int send_iq_frame(struct iq_frame_struct_32* iq_frame, int socket)
 
 int main(int argc, char* argv[])
 {
+    signal(SIGPIPE, SIG_IGN);
     log_set_level(LOG_TRACE);
     configuration config;
 	int ret = 0;
@@ -130,15 +131,23 @@ int main(int argc, char* argv[])
 		
 		/* This function blocks until a client connects to the server */
 		int * sockets = malloc(2*sizeof(int)); //[server, client] 
-        iq_stream_con(sockets);        
-        // TODO: Check and handle success
+        if (iq_stream_con(sockets) != 0)
+        {
+            free(sockets);
+            continue;
+        }
         
         int exit_flag =0;
         while(!exit_flag) 
         {
         	// Acquire data buffer on the shared memory interface
         	active_buff_ind = wait_buff_ready(input_sm_buff);
-       	    if (active_buff_ind < 0){exit_flag = active_buff_ind; break;}
+       	    if (active_buff_ind < 0 || active_buff_ind == TERMINATE)
+            {
+                exit_flag = active_buff_ind;
+                if (active_buff_ind == TERMINATE) { run_server = 0; }
+                break;
+            }
             iq_frame->header = (struct iq_header_struct*) input_sm_buff->shm_ptr[active_buff_ind];
 			iq_frame->payload = ((float *) input_sm_buff->shm_ptr[active_buff_ind] )+ IQ_HEADER_LENGTH/sizeof(float);
 			CHK_SYNC_WORD(check_sync_word(iq_frame->header));
@@ -150,11 +159,18 @@ int main(int argc, char* argv[])
 			if(ret !=0){log_error("Closing connection"); break;}
 			
 			/* Waiting for further download commands on the Ethernet link*/
-			int bytes_recieved = recv(sockets[1],eth_cmd,1024,0);
+			int bytes_recieved = recv(sockets[1], eth_cmd, sizeof(eth_cmd) - 1, 0);
+            if (bytes_recieved <= 0)
+            {
+                log_info("Client disconnected");
+                exit_flag = 1;
+                break;
+            }
 			eth_cmd[bytes_recieved] = '\0';
 			if (strcmp(eth_cmd, "IQDownload") !=0){exit_flag=1;}       
        }
         iq_stream_close(sockets);
+        free(sockets);
     }
 	destory_sm_buffer(input_sm_buff);
 	log_info("DAQ chain IQ server has exited.");

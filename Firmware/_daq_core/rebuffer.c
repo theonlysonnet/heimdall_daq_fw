@@ -356,8 +356,9 @@ int main(int argc, char* argv[])
     /* Free up buffers */     
     for(int m=0;m<ch_num;m++)
     {
-        free((circ_buff_structs + m * sizeof(*circ_buff_structs))->iq_circ_buffer);       
+        free(circ_buff_structs[m].iq_circ_buffer);       
     }
+    free(circ_buff_structs);
     log_info("Rebuffering block exited");
     return 0;
     
