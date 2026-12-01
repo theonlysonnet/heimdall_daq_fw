@@ -133,7 +133,7 @@ This sends `SIGTERM` for graceful shutdown (canceling USB transfers, turning off
 
 ## 6. Key Differences & Fixes in This macOS Port
 
-All changes are cross-platform (Linux builds and scripts remain intact):
+All changes are cross-platform (Linux builds and scripts remain intact). For the full internal architecture, IPC map, and line-level engineering rationale behind every fix below, see [**`MACOS_PORTING.md`**](MACOS_PORTING.md).
 
 | Area | macOS Issue Solved | Implementation |
 | :--- | :--- | :--- |

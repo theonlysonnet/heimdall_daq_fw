@@ -67,7 +67,8 @@ sudo ./daq_stop.sh
 
 | Resource | Description |
 | :--- | :--- |
-| [`MACOS_SETUP.md`](MACOS_SETUP.md) | Complete Apple Silicon macOS build, run, verification, technical diff, and troubleshooting guide |
+| [`MACOS_SETUP.md`](MACOS_SETUP.md) | Complete Apple Silicon macOS build, run, verification, and troubleshooting guide |
+| [`MACOS_PORTING.md`](MACOS_PORTING.md) | Deep-dive architecture, IPC map, and engineering analysis of all macOS `arm64` porting fixes |
 | [`LINUX_SETUP.md`](LINUX_SETUP.md) | Complete Linux (`aarch64`/`x86_64`) installation, Ne10/KFR, Conda, simulation, and testing guide |
 | [`Firmware/daq_chain_config.ini`](Firmware/daq_chain_config.ini) | Sample rate, CPI size, gain, calibration, and output interface (`eth` vs `shmem`) configuration |
 | [`Documentation/`](Documentation/) | Upstream HeIMDALL DAQ architecture PDF documentation |
