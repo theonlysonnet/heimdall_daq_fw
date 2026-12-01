@@ -1,270 +1,84 @@
-# HeIMDALL DAQ Firmware
-Coherent data acquisition signal processing chain for multichannel SDRs.
+# HeIMDALL DAQ Firmware (macOS Apple Silicon + Linux Fork)
 
-Tested on the Raspberry Pi 4. Should work with all models, 2GB, 4GB and 8GB.
-Should also be compatible with other systems including x86, but a system with at least 4-CPU cores is probably required.
+Coherent multichannel data acquisition and phase/delay calibration firmware for **KrakenSDR** (5× RTL2838) and compatible coherent RTL-SDR arrays.
 
-## Usage
+> **Fork Notice (Modified 2026-12-01):**
+> This repository (`theonlysonnet/heimdall_daq_fw`) is a modified fork of upstream [**`krakenrf/heimdall_daq_fw`**](https://github.com/krakenrf/heimdall_daq_fw) licensed under the **GNU General Public License v3.0** ([`LICENSE`](LICENSE)).
+>
+> **How this fork diverges from upstream:**
+> - Adds **native macOS Apple Silicon (`arm64`) support** so a KrakenSDR can plug directly into a Mac's USB-C port at full `2.4 MS/s` with zero Linux host, Raspberry Pi, Rosetta 2, or Docker VM.
+> - Replaces Linux-only `libNE10`/`libkfr_capi` on macOS with Apple's built-in **`Accelerate`** (`vDSP_desamp`) framework, adds a generation-safe `pthread_barrier_t` shim and proper `buff_ind_mutex` locking, fixes XNU POSIX shared-memory (`/`-prefix, `fstat`-clamped `mmap`, `MAP_FAILED` checks) and BSD `O_NONBLOCK` FIFO handling, and adds reconnect-safe TCP streaming on default port **`5500`** on macOS (avoiding macOS AirPlay Receiver on `:5000`).
+> - Provides one-command macOS installation (`./setup_macos.sh`) and non-root start/stop scripts (`Firmware/daq_start_macos.sh`, `Firmware/daq_stop_macos.sh`).
+> - Preserves full **Linux (`x86_64` / `aarch64`)** build and runtime compatibility.
 
-Heimdall is the data acquisition software for KrakenSDR. It needs to be used together with DSP software like our direction finding or GNU Radio software.
+---
 
-If you are running a Raspberry Pi 4/5 or Orange Pi 5B we recommend starting with our ready to use images at https://www.dropbox.com/scl/fo/uf6uosh31syxwt8m32pl4/ANeDj_epfa_PRliPPqCDSoU?rlkey=ovo459p6aiwio785d0h56lj7h&e=1&dl=0 or https://drive.google.com/drive/folders/14NuCOGM1Fh1QypDNMngXEepKYRBsG--B?usp=sharing
+## Architecture Overview
 
-These images contain heimdall and the direction finding code. The direction finding software autostarts on boot if the KrakenSDR is plugged in and powered.
+Heimdall runs as a 6-process streaming pipeline linked by double-buffered POSIX shared memory and named FIFOs:
 
-Follow the installation guide on the Wiki at https://github.com/krakenrf/krakensdr_docs/wiki/02.-Direction-Finding-Quickstart-Guide
-
-Alternatively, if you are on another system see our Wiki at for Docker and Virtual Box options https://github.com/krakenrf/krakensdr_docs/wiki/09.-VirtualBox,-Docker-Images-and-Install-Scripts#install-scripts, or see below for manual install information.
-
-## Manual Installation
-
-Manual install is only required if you are not using the premade images, and are setting up the software from a clean system. If you just want to run the DoA or PR software using a premade image please take a look at our Wiki https://github.com/krakenrf/krakensdr_docs/wiki, specifically the "Direction Finding Quickstart Guide", and the "VirtualBox, Docker Images and Install Scripts" sections.
-
-### Install script
-
-If a premade image does not exist for your computing device, you can use one of our install scripts to automate a fresh install. The script will install heimdall, and the DoA and PR DSP software automatically. Details on the Wiki at https://github.com/krakenrf/krakensdr_docs/wiki/10.-VirtualBox,-Docker-Images-and-Install-Scripts#install-scripts
-
-### Manual Step by Step Install
-
-We recommend using the install script if you are installing to a fresh system instead of doing this step by step install. However, if you are having problems doing the step by step install may help you figure out what is going wrong.
-
-This code should run on any Linux system running on a aarch64(ARM64) or x86_64 systems. 
-
-It been tested on [RaspiOS Lite 64-bit](https://downloads.raspberrypi.org/raspios_lite_arm64/images), Ubuntu 64-bit and Armbian 64-bit. 
-
-Note that due to the use of conda, the install will only work on 64-bit systems. If you do not wish to use conda, it is possible to install to 32-bit systems. However, the reason conda is used is because the Python repo's don't appear to support numba on several ARM devices without conda. 
-
-Steps prefixed with [ARM] should only be run on ARM systems. Steps prefixed with [x86_64] should only be run on x86_64 systems.
-
-1. Install build dependencies
-```
-sudo apt update
-sudo apt install build-essential git cmake libusb-1.0-0-dev lsof libzmq3-dev
+```text
+KrakenSDR (5× RTL2838 USB)
+  └─▶ rtl_daq.out ─▶ rebuffer.out ─▶ decimate.out ─▶ delay_sync.py ─▶ iq_server.out (TCP :5500 macOS / :5000 Linux)
+                                                           └─────────▶ hw_controller.py (TCP :5001 control)
 ```
 
-If you are using a KerberosSDR on a Raspberry Pi 4 with the third party switches by Corey Koval, or an equivalent switch board:
+---
 
-```
-sudo apt install pigpio
-```   
-   
-2. Install custom KrakenRF RTL-SDR kernel driver
-```    
-cd
-git clone https://github.com/krakenrf/librtlsdr
-cd librtlsdr
-sudo cp rtl-sdr.rules /etc/udev/rules.d/rtl-sdr.rules
-mkdir build
-cd build
-cmake ../ -DINSTALL_UDEV_RULES=ON
-make
-sudo ln -s ~/librtlsdr/build/src/rtl_test /usr/local/bin/kraken_test
+## Quickstart
 
-echo 'blacklist dvb_usb_rtl28xxu' | sudo tee --append /etc/modprobe.d/blacklist-dvb_usb_rtl28xxu.conf
-```
+### macOS (Apple Silicon / `arm64`)
+Requires Xcode Command Line Tools and native Homebrew (`/opt/homebrew`). **Do not run with `sudo` on macOS.**
 
-Restart the system
-``` 
-sudo reboot
-```
-
-3. [ARM]  Install the Ne10 DSP library for ARM devices
-    
-For ARM 64-bit (e.g. Running 64-Bit Raspbian OS on Pi 4) *More info on building Ne10: https://github.com/projectNe10/Ne10/blob/master/doc/building.md#building-ne10*
-
-```
-cd
-git clone https://github.com/krakenrf/Ne10
-cd Ne10
-mkdir build
-cd build
-cmake -DNE10_LINUX_TARGET_ARCH=aarch64 -DGNULINUX_PLATFORM=ON -DCMAKE_C_FLAGS="-mcpu=native -Ofast -funsafe-math-optimizations" ..
-make
- ```
- 
-3. [X86_64] Install the KFR DSP library 
 ```bash
-sudo apt-get install clang
+# 1. One-command build (Homebrew deps, KrakenRF librtlsdr, _daq_core, Python 3.11 .venv)
+./setup_macos.sh
+
+# 2. Start Heimdall DAQ (wait ~8–12s for noise-source calibration lock)
+cd Firmware
+./daq_start_macos.sh
+
+# 3. Stop cleanly
+./daq_stop_macos.sh
 ```
-Build and install the library
+
+- **TCP IQ Stream:** `127.0.0.1:5500` *(avoids macOS AirPlay Receiver on `:5000`; override via `HEIMDALL_IQ_PORT`)*
+- **TCP Control (`FREQ`/`GAIN`):** `127.0.0.1:5001`
+- **Full macOS guide, manual build steps, port details & troubleshooting:** see [**`MACOS_SETUP.md`**](MACOS_SETUP.md)
+
+### Linux (`aarch64` / `x86_64` / Raspberry Pi 4 & 5)
+For Raspberry Pi 4/5 or Orange Pi 5B, KrakenRF provides ready-to-use SD card images and install scripts. For bare-metal Linux installs:
+
 ```bash
-cd
-git clone https://github.com/krakenrf/kfr
-cd kfr
-mkdir build
-cd build
-cmake -DENABLE_CAPI_BUILD=ON -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release ..
-make
+cd Firmware
+sudo env "PATH=$HOME/miniforge3/envs/kraken/bin:$PATH" ./daq_start_sm.sh
+
+# Stop
+sudo ./daq_stop.sh
 ```
 
-Copy the built library over to the system library folder:
+- **TCP IQ Stream:** `0.0.0.0:5000` (when `out_data_iface_type = eth` in `Firmware/daq_chain_config.ini`)
+- **TCP Control (`FREQ`/`GAIN`):** `0.0.0.0:5001`
+- **Full Linux guide (prebuilt images, `udev`/blacklist, `Ne10`/`KFR`, Conda, MKL, unit tests):** see [**`LINUX_SETUP.md`**](LINUX_SETUP.md)
 
-```
-sudo cp ~/kfr/build/lib/* /usr/local/lib
-```
+---
 
-Copy the include file over to the system includes folder:
+## Documentation & Configuration
 
-```
-sudo mkdir /usr/include/kfr
-sudo cp ~/kfr/include/kfr/capi.h /usr/include/kfr
-```
+| Resource | Description |
+| :--- | :--- |
+| [`MACOS_SETUP.md`](MACOS_SETUP.md) | Complete Apple Silicon macOS build, run, verification, technical diff, and troubleshooting guide |
+| [`LINUX_SETUP.md`](LINUX_SETUP.md) | Complete Linux (`aarch64`/`x86_64`) installation, Ne10/KFR, Conda, simulation, and testing guide |
+| [`Firmware/daq_chain_config.ini`](Firmware/daq_chain_config.ini) | Sample rate, CPI size, gain, calibration, and output interface (`eth` vs `shmem`) configuration |
+| [`Documentation/`](Documentation/) | Upstream HeIMDALL DAQ architecture PDF documentation |
+| [KrakenRF Wiki](https://github.com/krakenrf/krakensdr_docs/wiki) | Official KrakenSDR hardware, DOA, and Passive Radar documentation |
 
-Run ldconfig to reset library cache:
+---
 
-```
-sudo ldconfig
-```
+## License & Attribution
 
-4. Install Miniforge
+This project is free software licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see [`LICENSE`](LICENSE). It comes with **no warranty** to the extent permitted by applicable law.
 
-Install via the appropriate script for the system you are using (ARM aarch64 / x86_64)
-
-[ARM]
-```
-cd
-wget https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-aarch64.sh
-chmod ug+x Miniforge3-Linux-aarch64.sh
-./Miniforge3-Linux-aarch64.sh
-```
-Read the license agreement and select ENTER or [yes] for all questions and wait a few minutes for the installation to complete.
-
-[x86_64]
-```
-cd
-wget https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh
-chmod ug+x Miniforge3-Linux-x86_64.sh
-./Miniforge3-Linux-x86_64.sh
-```
-
-Restart the Pi, or logout, then log on again.
-
-```
-sudo reboot
-```
-
-Disable the default base environment.
-
-```
-conda config --set auto_activate_base false
-```
-
-Restart the Pi, or logout, then log on again.
-
-```
-sudo reboot
-```
-
-5. Setup the Miniconda Environment
-
-``` 
-conda create -n kraken python=3.9.7
-conda activate kraken
-
-conda install scipy==1.9.3
-conda install numba==0.56.4
-conda install configparser
-conda install pyzmq
-conda install scikit-rf 
-```
-
-6. Create a root folder and clone the Heimdall DAQ Firmware
-
-```
-cd
-mkdir krakensdr
-cd krakensdr
-
-git clone https://github.com/krakenrf/heimdall_daq_fw
-cd heimdall_daq_fw
-```
-
-7. Build Heimdall C files
-
-Browse to the _daq_core folder
-
-```
-cd ~/krakensdr/heimdall_daq_fw/Firmware/_daq_core/
-```
-
-Copy librtlsdr library and includes to the _daq_core folder
-
-```
-cp ~/librtlsdr/build/src/librtlsdr.a .
-cp ~/librtlsdr/include/rtl-sdr.h .
-cp ~/librtlsdr/include/rtl-sdr_export.h .
-```
-
-[ARM] If you are on an ARM device, copy the libNe10.a library over to _daq_core
-```
-cp ~/Ne10/build/modules/libNE10.a .
-```
-
-[PI 4 ONLY] If you are using a KerberosSDR with third party switches by Corey Koval, or equivalent, make sure you uncomment the line `PIGPIO=-lpigpio -DUSEPIGPIO` in the Makefile. If not, leave it commented out.
-
-``` 
-nano Makefile
-```
-
-Make your changes, then Ctrl+X, Y to save and exit nano.
-
-[ALL] Now build Heimdall
-
-``` 
-make
-```
-
-## Intel Optimizations:
-If you are running a machine with an Intel x86_64 CPU, you can install the highly optimized Intel MKL BLAS and Intel SVML libraries for a significant speed boost. Installing on AMD CPUs can also help.
-
-```
-conda activate kraken
-conda install "blas=*=mkl"
-conda install -c numba icc_rt
-```
-
-## Next Steps:
-
-Now you will probably want to install the direction of arrival DSP code found in https://github.com/krakenrf/krakensdr_doa.
-
-## Advanced Operation Notes:
-### Test Run:
-The data acquisition chain can be started by simply running the 'daq_start_sm.sh' script in sudo mode.
-```bash
-cd ~/krakensdr/heimdall_daq_fw
-sudo ./daq_start_sm.sh
-```
-
-In order to start the system in simulation mode run the 'daq_synthetic_start.sh' script in sudo mode.
-```bash
-cd ~/krakensdr/heimdall_daq_fw
-sudo ./daq_synthetic_start.sh
-```
-
-Prior to the system startup set parameters of the required operation mode in the 'daq_chain_config.ini'.
-
-After starting the system the modules of the DAQ chain produce log files in the "Firmware/_logs" folder.
-
-### Testing:
-To perform unit testing on the daq chain, run the 'unit_test.sh' script. This will generate simple human readable results to the standard output. More detailed information about the results of the tests are generated into the "Firmware/_testing/test_logs" folder. It is highly recommended to use the configuration file found in the "/config_files/unit_test_k4" folder for these tests.
-
-### Documenation:
-The latest version of the documentation of the DAQ chain can be found in the Documenation folder in pdf format.
-
-
-### Appendix. [IF REQUIRED] Install Python 3.8
-
-Python 3.8 or newer is required due to its built-in shared memory library. Note that the latest Raspbian versions now come preinstalled with Python 3.8 so this step is not required.
-
-```
-sudo apt-get update
-sudo apt-get install -y build-essential tk-dev libncurses5-dev libncursesw5-dev libreadline6-dev libdb5.3-dev libgdbm-dev libsqlite3-dev libssl-dev libbz2-dev libexpat1-dev liblzma-dev zlib1g-dev libffi-dev tar wget vim
-wget https://www.python.org/ftp/python/3.8.0/Python-3.8.0.tgz
-sudo tar zxf Python-3.8.0.tgz
-cd Python-3.8.0
-sudo ./configure --enable-optimizations
-sudo make -j 4
-sudo make install
-```
-
-Authors: Tamás Pető, Carl Laufer
+- **Original Upstream Project:** [`krakenrf/heimdall_daq_fw`](https://github.com/krakenrf/heimdall_daq_fw)
+- **Original Authors:** Tamás Pető, Carl Laufer (KrakenRF)
+- **macOS Apple Silicon Fork Modifications (2026):** Maintained in [`theonlysonnet/heimdall_daq_fw`](https://github.com/theonlysonnet/heimdall_daq_fw) under the same GPL-3.0 license.

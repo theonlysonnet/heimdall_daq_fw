@@ -20,7 +20,7 @@
 """
 import logging
 from struct import pack, unpack
-from multiprocessing import shared_memory
+from multiprocessing import shared_memory, resource_tracker
 import numpy as np
 import os
 
@@ -45,19 +45,14 @@ class outShmemIface():
         self.memories = []
         self.buffers = []
         
-        # Try to remove shared memories if already exist
-        try:
-            shmem_A = shared_memory.SharedMemory(name=shmem_name+'_A',create=False, size=shmem_size)
-            shmem_A.close()
-            #shmem_A.unlink()
-        except FileNotFoundError as err:
-            self.logger.warning("Shared memory not exist")
-        try:
-            shmem_B = shared_memory.SharedMemory(name=shmem_name+'_B',create=False, size=shmem_size)
-            shmem_B.close()
-            #shmem_B.unlink()
-        except FileNotFoundError as err:
-            self.logger.warning("Shared memory not exist")
+        # Try to remove shared memories if already exist (omit size= for macOS 16KB page alignment)
+        for suffix in ('_A', '_B'):
+            try:
+                old_shm = shared_memory.SharedMemory(name=shmem_name + suffix, create=False)
+                old_shm.close()
+                old_shm.unlink()
+            except FileNotFoundError:
+                self.logger.warning("Shared memory not exist")
         
         # Create the shared memories
         self.memories.append(shared_memory.SharedMemory(name=shmem_name+'_A',create=True, size=shmem_size))
@@ -101,7 +96,10 @@ class outShmemIface():
     def destory_sm_buffer(self):
         for memory in self.memories:
             memory.close()
-            #memory.unlink()
+            try:
+                memory.unlink()
+            except FileNotFoundError:
+                pass
         
         if self.fw_ctr_fifo is not None:            
             os.close(self.fw_ctr_fifo)
@@ -157,8 +155,16 @@ class inShmemIface():
         
         if self.fw_ctr_fifo is not None:
             if unpack('B', os.read(self.fw_ctr_fifo, 1))[0] == INIT_READY:
-                self.memories.append(shared_memory.SharedMemory(name=shmem_name+'_A'))
-                self.memories.append(shared_memory.SharedMemory(name=shmem_name+'_B'))
+                shm_a = shared_memory.SharedMemory(name=shmem_name+'_A')
+                shm_b = shared_memory.SharedMemory(name=shmem_name+'_B')
+                # Unregister non-owned segments so resource_tracker does not unlink producer SHM
+                try:
+                    resource_tracker.unregister(shm_a._name, "shared_memory")
+                    resource_tracker.unregister(shm_b._name, "shared_memory")
+                except Exception:
+                    pass
+                self.memories.append(shm_a)
+                self.memories.append(shm_b)
                 self.buffers.append(np.ndarray((self.memories[0].size,), 
                                                 dtype=np.uint8, 
                                                 buffer=self.memories[0].buf))

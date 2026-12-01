@@ -26,7 +26,6 @@
 
 #include <stdio.h>
 #include <stdlib.h>
-#include <malloc.h>
 #include <unistd.h>
 #include <stdbool.h>
 #include <string.h>
@@ -38,6 +37,8 @@
 
 #ifdef ARM_NEON
 #include "NE10.h"
+#elif defined(__APPLE__)
+#include <Accelerate/Accelerate.h>
 #else
 #include <kfr/capi.h>
 #endif
@@ -132,9 +133,9 @@ int main(int argc, char **argv)
      /* Initializing input shared memory interface */
     struct shmem_transfer_struct* input_sm_buff = calloc(1, sizeof(struct shmem_transfer_struct));
     if((config.cpi_size*dec)>=config.cal_size)
-    {input_sm_buff->shared_memory_size = config.cpi_size*config.num_ch*dec*4*2+IQ_HEADER_LENGTH;}
+    {input_sm_buff->shared_memory_size = config.cpi_size*config.num_ch*dec*sizeof(uint8_t)*2+IQ_HEADER_LENGTH;}
     else
-    {input_sm_buff->shared_memory_size = config.cal_size*config.num_ch*4*2+IQ_HEADER_LENGTH;}
+    {input_sm_buff->shared_memory_size = config.cal_size*config.num_ch*sizeof(uint8_t)*2+IQ_HEADER_LENGTH;}
     input_sm_buff->io_type = 1; // Input type
     
     strcpy(input_sm_buff->shared_memory_names[0], DECIMATOR_IN_SM_NAME_A);
@@ -194,6 +195,27 @@ int main(int argc, char **argv)
             {FATAL_ERR("Failed to initialise FIR instance structure")}
             else{log_info("FIR filter instance initialized");}
         }
+    #elif defined(__APPLE__)
+        size_t hist_len = (tap_size > 1) ? (tap_size - 1) : 0;
+        float* fir_input_buffer_i = calloc(hist_len + config.cpi_size*dec, sizeof(float));
+        float* fir_input_buffer_q = calloc(hist_len + config.cpi_size*dec, sizeof(float));
+        CHK_MALLOC(fir_input_buffer_i)
+        CHK_MALLOC(fir_input_buffer_q)
+
+        float* fir_output_buffer_i = calloc(config.cpi_size, sizeof(float));
+        float* fir_output_buffer_q = calloc(config.cpi_size, sizeof(float));
+        CHK_MALLOC(fir_output_buffer_i)
+        CHK_MALLOC(fir_output_buffer_q)
+
+        float* fir_coeffs = calloc(tap_size, sizeof(float));
+        float* fir_coeffs_rev = calloc(tap_size, sizeof(float));
+        CHK_MALLOC(fir_coeffs)
+        CHK_MALLOC(fir_coeffs_rev)
+
+        float* fir_hist_i = calloc(ch_no * (hist_len > 0 ? hist_len : 1), sizeof(float));
+        float* fir_hist_q = calloc(ch_no * (hist_len > 0 ? hist_len : 1), sizeof(float));
+        CHK_MALLOC(fir_hist_i)
+        CHK_MALLOC(fir_hist_q)
     #else // X86                 
         kfr_f32* fir_input_buffer_i = kfr_allocate(config.cpi_size*dec*sizeof(kfr_f32));
         kfr_f32* fir_input_buffer_q = kfr_allocate(config.cpi_size*dec*sizeof(kfr_f32));
@@ -209,11 +231,16 @@ int main(int argc, char **argv)
     if (fir_coeff_fd == NULL) {FATAL_ERR("Failed to open FIR coefficient file")}
     int k=0;
     while (fscanf(fir_coeff_fd, "%f", &fir_coeffs[k++]) != EOF);
+    fclose(fir_coeff_fd);
     if (k-1==tap_size){log_info("FIR filter coefficienrs are initialized, tap size: %d",k-1);}
     else{FATAL_ERR("FIR filter coefficients initialization failed")}
     
-    /* Initializing FIR filter on X86-64*/
-    #ifndef ARM_NEON
+    /* Initializing FIR filter on X86-64 / macOS */
+    #if defined(__APPLE__)
+        for (size_t t = 0; t < tap_size; t++) {
+            fir_coeffs_rev[t] = fir_coeffs[tap_size - 1 - t];
+        }
+    #elif !defined(ARM_NEON)
         KFR_FILTER_F32* fir_filter_plan = kfr_filter_create_fir_plan_f32(fir_coeffs, tap_size);
     #endif
     uint64_t cpi_index=-1;
@@ -260,16 +287,41 @@ int main(int argc, char **argv)
                         if (filter_reset)
                             #ifdef ARM_NEON
                                 {for(int m=0;m<ch_no*2;m++){memset(fir_state_vectors[m], 0, (tap_size+fir_blocksize-1)*sizeof(ne10_float32_t));}}
+                            #elif defined(__APPLE__)
+                                {if (hist_len > 0) { memset(fir_hist_i, 0, ch_no*hist_len*sizeof(float)); memset(fir_hist_q, 0, ch_no*hist_len*sizeof(float)); }}
                             #else
                                 log_warn("Filter reset is not yet implemented on X86 platform");
                             #endif
                         for(int ch_index=0;ch_index<iq_header->active_ant_chs;ch_index++)                    
                         {
-                            #ifndef ARM_NEON
+                            #if !defined(ARM_NEON) && !defined(__APPLE__)
                                 // For downsampling  - X86
                                 int out_sample_index=0; 
                                 int dec_index = 0; 
                             #endif
+                            #if defined(__APPLE__)
+                                size_t n_in = (size_t)iq_header->cpi_length * (size_t)dec;
+                                if (hist_len > 0) {
+                                    memcpy(fir_input_buffer_i, fir_hist_i + ch_index * hist_len, hist_len * sizeof(float));
+                                    memcpy(fir_input_buffer_q, fir_hist_q + ch_index * hist_len, hist_len * sizeof(float));
+                                }
+                                for(size_t sample_index=0; sample_index<n_in; sample_index++)
+                                {
+                                    fir_input_buffer_i[hist_len + sample_index] = (input_data_buffer[2*sample_index]-DC)/DC;
+                                    fir_input_buffer_q[hist_len + sample_index] = (input_data_buffer[2*sample_index+1]-DC)/DC;
+                                }
+                                vDSP_desamp(fir_input_buffer_i, (vDSP_Stride)dec, fir_coeffs_rev, fir_output_buffer_i, (vDSP_Length)iq_header->cpi_length, (vDSP_Length)tap_size);
+                                vDSP_desamp(fir_input_buffer_q, (vDSP_Stride)dec, fir_coeffs_rev, fir_output_buffer_q, (vDSP_Length)iq_header->cpi_length, (vDSP_Length)tap_size);
+                                if (hist_len > 0 && n_in >= hist_len) {
+                                    memcpy(fir_hist_i + ch_index * hist_len, fir_input_buffer_i + n_in, hist_len * sizeof(float));
+                                    memcpy(fir_hist_q + ch_index * hist_len, fir_input_buffer_q + n_in, hist_len * sizeof(float));
+                                }
+                                for(uint32_t sample_index=0; sample_index<iq_header->cpi_length; sample_index++)
+                                {
+                                    output_data_buffer[2*sample_index]   = fir_output_buffer_i[sample_index];
+                                    output_data_buffer[2*sample_index+1] = fir_output_buffer_q[sample_index];
+                                }
+                            #else
                             //De-interleaving input data
                             for(int sample_index=0; sample_index<iq_header->cpi_length*dec; sample_index++)
                             {
@@ -307,6 +359,7 @@ int main(int argc, char **argv)
                                         out_sample_index+=2;
                                     }
                                 }                            
+                            #endif
                             #endif
                             input_data_buffer  += 2*iq_header->cpi_length*dec;
                             output_data_buffer += 2*iq_header->cpi_length;

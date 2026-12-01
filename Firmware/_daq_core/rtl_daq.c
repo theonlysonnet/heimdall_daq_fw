@@ -32,10 +32,56 @@
  */
 
 #include <pthread.h>
+#include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <assert.h>
 #include <math.h>
+
+#ifdef __APPLE__
+typedef struct {
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    unsigned int count;
+    unsigned int trip_count;
+    unsigned int generation;
+} pthread_barrier_t;
+
+typedef int pthread_barrierattr_t;
+
+static int pthread_barrier_init(pthread_barrier_t *b, const pthread_barrierattr_t *attr, unsigned int count) {
+    (void)attr;
+    if (count == 0) return EINVAL;
+    if (pthread_mutex_init(&b->mutex, NULL) != 0) return -1;
+    if (pthread_cond_init(&b->cond, NULL) != 0) {
+        pthread_mutex_destroy(&b->mutex);
+        return -1;
+    }
+    b->trip_count = count;
+    b->count = 0;
+    b->generation = 0;
+    return 0;
+}
+
+static int pthread_barrier_wait(pthread_barrier_t *b) {
+    pthread_mutex_lock(&b->mutex);
+    unsigned int gen = b->generation;
+    b->count++;
+    if (b->count >= b->trip_count) {
+        b->count = 0;
+        b->generation++;
+        pthread_cond_broadcast(&b->cond);
+        pthread_mutex_unlock(&b->mutex);
+        return 1;
+    }
+    while (gen == b->generation) {
+        pthread_cond_wait(&b->cond, &b->mutex);
+    }
+    pthread_mutex_unlock(&b->mutex);
+    return 0;
+}
+#endif
 
 #include <stdlib.h>
 #include <string.h>
@@ -77,7 +123,15 @@ pthread_cond_t buff_ind_cond; // This signal is used to notice the main thread t
 pthread_t fifo_read_thread;  
 static pthread_barrier_t rtl_init_barrier;
 
-int reconfig_trigger=0, exit_flag=0;
+int reconfig_trigger=0;
+volatile sig_atomic_t exit_flag=0;
+
+static void sig_handler(int sig)
+{
+    (void)sig;
+    exit_flag = 1;
+    pthread_cond_broadcast(&buff_ind_cond);
+}
 int noise_source_state = 0; // Noise source state is used also to track the calibration frame status!
 int last_noise_source_state = 0;
 int gain_change_flag;
@@ -181,6 +235,10 @@ void * fifo_read_tf(void* arg)
         return NULL;
     }
     int zmq_socket_flags = 0;//|ZMQ_NOBLOCK;
+    int rcv_timeout_ms = 500;
+    int linger_ms = 0;
+    zmq_setsockopt(responder, ZMQ_RCVTIMEO, &rcv_timeout_ms, sizeof(rcv_timeout_ms));
+    zmq_setsockopt(responder, ZMQ_LINGER, &linger_ms, sizeof(linger_ms));
 
     // Initialize message structure
     struct hdaq_im_msg_struct* msg;    
@@ -189,8 +247,12 @@ void * fifo_read_tf(void* arg)
     /* Main thread loop*/
     while(!exit_flag){
         
-        // Blocks until command is received
-        zmq_recv (responder, msg, 128, zmq_socket_flags);        
+        // Blocks up to 500ms so exit_flag is polled cleanly on shutdown
+        int nbytes = zmq_recv (responder, msg, 128, zmq_socket_flags);
+        if (nbytes < 0) {
+            if (errno == EAGAIN || errno == EINTR) continue;
+            break;
+        }
         log_info("IM Request from: %d",msg->source_module_identifier);
         log_info("Command id: %c",msg->command_identifier);
         
@@ -280,6 +342,9 @@ void * fifo_read_tf(void* arg)
         pthread_cond_signal(&buff_ind_cond);
         pthread_mutex_unlock(&buff_ind_mutex); 
     }
+    free(msg);
+    zmq_close(responder);
+    zmq_ctx_term(context);
     return NULL;
 }
 
@@ -309,10 +374,12 @@ void rtlsdrCallback(unsigned char *buf, uint32_t len, void *ctx)
     memcpy(rtl_rec->buffer + buffer_size * wr_buff_ind, buf, len);    
     
     log_debug("Read at device:%d, buff index:%llu, write index:%d",rtl_rec->dev_ind, rtl_rec->buff_ind, wr_buff_ind);
-    rtl_rec->buff_ind++;
 
     /* Signal to the main thread that new data is ready */
+    pthread_mutex_lock(&buff_ind_mutex);
+    rtl_rec->buff_ind++;
     pthread_cond_signal(&buff_ind_cond);
+    pthread_mutex_unlock(&buff_ind_mutex);
 }
 
 void *read_thread_entry(void *arg)
@@ -474,7 +541,7 @@ int main( int argc, char** argv )
     char dev_serial[16];
     sprintf(dev_serial, "%d", config.ctr_channel_serial_no);
     int ctr_channel_dev_index = rtlsdr_get_index_by_serial(dev_serial);    
-    if(ctr_channel_dev_index==-3)
+    if(ctr_channel_dev_index < 0)
     {
         log_warn("Failed to identify control channel index based on its configured serial number:%s",dev_serial);
         log_warn("Set to default device index: 0");
@@ -498,7 +565,7 @@ int main( int argc, char** argv )
         int dev_index = rtlsdr_get_index_by_serial(dev_serial);
         rtl_rec->dev_ind = dev_index;
         log_info("Device serial:%s, index: %d",dev_serial, dev_index);
-        if(dev_index==-3){log_fatal("The serial numbers of the devices are not yet configured, exiting.."); return(-1);}
+        if(dev_index < 0){log_fatal("The serial numbers of the devices are not yet configured, exiting.."); return(-1);}
 
         // Set noise control channel        
         if(dev_index == ctr_channel_dev_index){ctr_channel_index=i;}
@@ -551,7 +618,17 @@ int main( int argc, char** argv )
 	iq_header->noise_source_state=0;
 
     pthread_mutex_init(&buff_ind_mutex, NULL);
-    pthread_cond_init(&buff_ind_cond, NULL);     
+    pthread_cond_init(&buff_ind_cond, NULL);
+
+    /* Install clean shutdown signal handlers */
+    signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sig_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
 
     /* Spawn control thread */
     pthread_create(&fifo_read_thread, NULL, fifo_read_tf, NULL);
@@ -600,27 +677,37 @@ int main( int argc, char** argv )
      */
     while( !exit_flag )
     {   
-        /* We are checking here the current buffer indexes of the reader threads.
-         * All the reader threads should reach the same index before we could send out the data,
-         * and we could coninue the acquisition.
-        */        
-        pthread_cond_wait(&buff_ind_cond, &buff_ind_mutex); // TODO: Check- should we acquire mutex first?
-        data_ready = 1;
+        /* Wait until all reader threads have produced read_buff_ind. */
+        pthread_mutex_lock(&buff_ind_mutex);
+        while (!exit_flag)
+        {
+            data_ready = 1;
+            for(int i=0; i<ch_no; i++)
+            {
+                if (rtl_receivers[i].buff_ind <= read_buff_ind)
+                {data_ready = 0; break;}
+            }
+            if (data_ready) break;
+            pthread_cond_wait(&buff_ind_cond, &buff_ind_mutex);
+        }
+        if (exit_flag)
+        {
+            pthread_mutex_unlock(&buff_ind_mutex);
+            break;
+        }
         for(int i=0; i<ch_no; i++)
         {
             rtl_rec = &rtl_receivers[i];
-            if (rtl_rec->buff_ind <= read_buff_ind)
-            {data_ready = 0; break;}      
-        
             if((rtl_rec->buff_ind - read_buff_ind) >= NUM_BUFF)
-            {log_warn("Circular buffer may overrun. Consider increasing the number of buffers. RTL Buff index: %d, read_buff_ind: %d", rtl_rec->buff_ind, read_buff_ind);}
+            {log_warn("Circular buffer may overrun. Consider increasing the number of buffers. RTL Buff index: %llu, read_buff_ind: %llu", rtl_rec->buff_ind, read_buff_ind);}
             if(rtl_rec->buff_ind % NUM_BUFF == read_buff_ind % NUM_BUFF) 
             { 
-                log_warn("Likely race condition. Skipping data aquicision. RTL Buff index: %d, read_buff_ind: %d", rtl_rec->buff_ind, read_buff_ind);           
+                log_warn("Likely race condition. Skipping data aquicision. RTL Buff index: %llu, read_buff_ind: %llu", rtl_rec->buff_ind, read_buff_ind);           
                 data_ready = 0;
                 break;
             }
         }
+        pthread_mutex_unlock(&buff_ind_mutex);
                          
         if (data_ready == 1)
         {
@@ -694,7 +781,12 @@ int main( int argc, char** argv )
             if(overdrive_flags !=0)
                 log_warn("Overdrive detected, flags: 0x%02X", overdrive_flags);
 
-            fflush(stdout);
+            if (fflush(stdout) != 0 || ferror(stdout))
+            {
+                log_warn("stdout pipe closed, exiting..");
+                exit_flag = 1;
+                break;
+            }
             overdrive_flags=0;
             read_buff_ind ++;
             if (en_dummy_frame)
@@ -863,28 +955,21 @@ int main( int argc, char** argv )
             last_noise_source_state = noise_source_state;
         }
     } 
-    log_info("Exiting..");  
+    log_info("Exiting..");
+    if (config.en_noise_source_ctr == 1)
+    {
+        rtlsdr_set_bias_tee_gpio(rtl_receivers[ctr_channel_index].dev, 0, 0);
+    }
     for(int i=0; i<ch_no; i++)
     {     
         struct rtl_rec_struct *rtl_rec = &rtl_receivers[i];
         if(rtlsdr_cancel_async(rtl_rec->dev) != 0)
         {
-            log_fatal("Async read stop failed: %s", strerror(errno));
-            return -1;
+            log_warn("Async read stop failed: %s", strerror(errno));
         }        
         pthread_join(rtl_rec->async_read_thread, NULL);
         free(rtl_rec->buffer);
-
-        /* This does not work currently, TODO: Close the devices properly
-        if(rtlsdr_close(rtl_rec->dev) != 0)
-        {
-            fprintf(stderr, "[ ERROR ]  Device close failed: %s\n", strerror(errno));
-            exit(1);
-        }
-        fprintf(stderr, "[ INFO ] Device closed with id:%d\n",i);
-        */
     }
-    pthread_mutex_unlock(&buff_ind_mutex);
     pthread_join(fifo_read_thread, NULL);
     log_info("All the resources are free now");
     free(rtl_receivers);

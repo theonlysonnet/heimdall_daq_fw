@@ -38,7 +38,10 @@ from scipy import fft
 from scipy.optimize import curve_fit
 from configparser import ConfigParser
 import zmq
-import skrf as rf
+try:
+    import skrf as rf
+except ImportError:
+    rf = None
 
 import numba as nb
 from numba import jit, njit
@@ -202,6 +205,8 @@ class delaySynchronizer():
             self.iq_adjust = self.iq_adjust_amplitude * np.exp(1j*iq_adjust_phase) # Assemble IQ adjustment vector
             self.iq_adjust = np.insert(self.iq_adjust, self.std_ch_ind, 1+0j)
         elif self.iq_adjust_source == "touchstone":
+            if rf is None:
+                raise ImportError("scikit-rf is required when iq_adjust_source = touchstone")
             for m in range(self.M):
                 fname = join("_calibration", f"cable_ch{m}.s1p")
                 self.logger.info(f"Loading: {fname}")

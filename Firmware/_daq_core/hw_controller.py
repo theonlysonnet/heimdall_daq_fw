@@ -585,7 +585,8 @@ class CtrIfaceServer(threading.Thread):
         """
 
         self.logger = logging.getLogger(__name__)
-        threading.Thread.__init__(self)  
+        threading.Thread.__init__(self)
+        self.daemon = True
 
         # Control interface server parameters
         self.ctr_iface_port_no = 5001 # TODO: Set this port number from the ini file
